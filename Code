@@ -1,0 +1,1177 @@
+import tkinter as tk
+from tkinter import messagebox, ttk, scrolledtext, simpledialog
+import subprocess
+import os
+import shutil
+import threading
+import time
+import re
+import json
+import hashlib
+import socket
+import base64
+from datetime import datetime
+from pathlib import Path
+
+try:
+    from cryptography.fernet import Fernet
+except ImportError:
+    print("Warning: 'cryptography' library missing. Encryption may not work properly.")
+
+try:
+    import psutil
+except ImportError:
+    print("Warning: 'psutil' library missing. Process and network monitor may not work properly.")
+
+# ============================================================
+# Cryptographic secure storage
+# ============================================================
+
+class SecureStorage:
+    def __init__(self, app_name="nester"):
+        self.app_name = app_name
+        self.secret_file = os.path.expanduser(f"~/.{app_name}_secrets.enc")
+        self._init_keyring()
+    
+    def _init_keyring(self):
+        try:
+            import keyring
+            self.keyring = keyring
+            self.has_keyring = True
+        except ImportError:
+            self.has_keyring = False
+    
+    def _get_machine_key(self):
+        machine_info = ""
+        for path in ['/etc/machine-id', '/var/lib/dbus/machine-id']:
+            try:
+                if os.path.exists(path):
+                    with open(path) as f:
+                        machine_info += f.read().strip()
+            except Exception as e:
+                pass
+        if not machine_info:
+            machine_info = os.uname().nodename + str(os.getuid())
+        
+        digest = hashlib.sha256(machine_info.encode()).digest()
+        return base64.urlsafe_b64encode(digest)
+    
+    def store_secret(self, key, value):
+        if self.has_keyring:
+            try:
+                self.keyring.set_password(self.app_name, key, value)
+                return True
+            except Exception as e:
+                pass
+                
+        if 'Fernet' not in globals():
+            raise RuntimeError("Cryptography library missing – required for SecureStorage")
+            
+        try:
+            machine_key = self._get_machine_key()
+            f = Fernet(machine_key)
+            encrypted = f.encrypt(value.encode('utf-8'))
+            
+            secrets = {}
+            if os.path.exists(self.secret_file):
+                try:
+                    with open(self.secret_file, 'r', encoding='utf-8') as file:
+                        secrets = json.load(file)
+                except Exception as e:
+                    secrets = {}
+            secrets[key] = encrypted.decode('utf-8')
+            with open(self.secret_file, 'w', encoding='utf-8') as file:
+                json.dump(secrets, file)
+            os.chmod(self.secret_file, 0o600)
+            return True
+        except Exception as e:
+            print(f"Error saving secret: {e}")
+            return False
+    
+    def get_secret(self, key):
+        if self.has_keyring:
+            try:
+                val = self.keyring.get_password(self.app_name, key)
+                if val:
+                    return val
+            except Exception as e:
+                pass
+                
+        if 'Fernet' not in globals():
+            raise RuntimeError("Brak biblioteki cryptography – wymagane do działania SecureStorage")
+            
+        try:
+            if not os.path.exists(self.secret_file):
+                return None
+            machine_key = self._get_machine_key()
+            f = Fernet(machine_key)
+            
+            with open(self.secret_file, 'r', encoding='utf-8') as file:
+                secrets = json.load(file)
+            if key not in secrets:
+                return None
+                
+            encrypted = secrets[key].encode('utf-8')
+            decrypted = f.decrypt(encrypted).decode('utf-8')
+            return decrypted
+        except Exception as e:
+            print(f"Error reading secret: {e}")
+            return None
+
+
+# ============================================================
+# Physical events monitor
+# ============================================================
+
+class PhysicalMonitor:
+    def __init__(self, parent, shutdown_callback):
+        self.parent = parent
+        self.shutdown_callback = shutdown_callback
+        self.monitoring = False
+        self.known_usb_devices = self._load_known_usb()
+        self.last_shutdown_attempt = 0
+        
+    def _load_known_usb(self):
+        known_file = os.path.expanduser("~/.nester_known_usb.json")
+        if os.path.exists(known_file):
+            try:
+                with open(known_file) as f:
+                    return set(json.load(f))
+            except Exception as e:
+                print(f"Error loading USB JSON: {e}. Creating backup...")
+                try:
+                    shutil.copy(known_file, known_file + ".bak")
+                except Exception as e:
+                    pass
+        return set()
+    
+    def _save_known_usb(self):
+        known_file = os.path.expanduser("~/.nester_known_usb.json")
+        try:
+            with open(known_file, 'w') as f:
+                json.dump(list(self.known_usb_devices), f)
+            os.chmod(known_file, 0o600)
+        except Exception as e:
+            pass
+    
+    def start(self):
+        self.monitoring = True
+        self.thread = threading.Thread(target=self._monitor_loop, daemon=True)
+        self.thread.start()
+    
+    def stop(self):
+        self.monitoring = False
+    
+    def _get_usb_devices(self):
+        devices = set()
+        try:
+            usb_path = '/sys/bus/usb/devices'
+            for dev in os.listdir(usb_path):
+                dev_path = os.path.join(usb_path, dev)
+                if os.path.isdir(dev_path):
+                    vid_path = os.path.join(dev_path, 'idVendor')
+                    pid_path = os.path.join(dev_path, 'idProduct')
+                    serial_path = os.path.join(dev_path, 'serial')
+                    if os.path.exists(vid_path) and os.path.exists(pid_path):
+                        with open(vid_path) as f:
+                            vid = f.read().strip()
+                        with open(pid_path) as f:
+                            pid = f.read().strip()
+                        serial = "unknown"
+                        if os.path.exists(serial_path):
+                            try:
+                                with open(serial_path) as f:
+                                    serial = f.read().strip()
+                            except Exception:
+                                pass
+                        devices.add(f"{vid}:{pid}:{serial}")
+        except Exception as e:
+            print(f"USB read error: {e}")
+        return devices
+    
+    def _check_lid_state(self):
+        try:
+            lid_path = '/proc/acpi/button/lid/LID/state'
+            if not os.path.exists(lid_path):
+                if not getattr(self, '_lid_warning_shown', False):
+                    print("Info: /proc/acpi/button/lid/LID/state file missing (lid monitor unavailable).")
+                    self._lid_warning_shown = True
+                return 'unknown'
+            result = subprocess.run(
+                ['cat', lid_path],
+                capture_output=True, text=True, timeout=2
+            )
+            if 'closed' in result.stdout.lower():
+                return 'closed'
+            return 'open'
+        except Exception as e:
+            return 'unknown'
+    
+    def _monitor_loop(self):
+        last_usb = self._get_usb_devices()
+        last_lid = self._check_lid_state()
+        while self.monitoring:
+            try:
+                time.sleep(1)
+                current_usb = self._get_usb_devices()
+                new_devices = current_usb - last_usb
+                for device in new_devices:
+                    if device not in self.known_usb_devices:
+                        self.parent.root.after(0, self._handle_new_usb, device)
+                last_usb = current_usb
+                current_lid = self._check_lid_state()
+                if current_lid == 'closed' and last_lid == 'open':
+                    self.parent.root.after(0, self._handle_lid_closed)
+                last_lid = current_lid
+                self._check_thunderbolt()
+            except Exception as e:
+                print(f"Physical monitor error: {e}")
+                time.sleep(5)
+    
+    def _handle_new_usb(self, device_id):
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        if messagebox.askyesno(
+            "⚠️ NEW USB DEVICE",
+            f"Detected new USB device: {device_id}\n\n"
+            f"Is this your device?\n"
+            f"• YES → add to trusted\n"
+            f"• NO → block + alert\n\n"
+            f"Time: {timestamp}"
+        ):
+            self.known_usb_devices.add(device_id)
+            self._save_known_usb()
+            self.parent.status_bar.config(
+                text=f"✅ Trusted USB added: {device_id}",
+                fg=self.parent.colors['green'])
+        else:
+            self.parent.detector.play_alert_sound('critical')
+            self.parent.status_bar.config(
+                text=f"🚨 UNKNOWN USB: {device_id} — BLOCKED!",
+                fg=self.parent.colors['red'])
+            if messagebox.askyesno(
+                "🚨 CRITICAL ALERT",
+                f"Unknown USB device: {device_id}\n\n"
+                f"Possibilities: BadUSB, Rubber Ducky, keylogger\n\n"
+                f"Shutdown system immediately?"
+            ):
+                self._emergency_shutdown("Unknown USB")
+    
+    def _handle_lid_closed(self):
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        if messagebox.askyesno(
+            "🦇 LID CLOSED",
+            f"Lid closed at {timestamp}\n\n"
+            f"Shutdown system (shutdown -h now)?\n\n"
+            f"• YES → safe shutdown\n"
+            f"• NO → leave system running"
+        ):
+            self._emergency_shutdown("Lid closed")
+    
+    def _check_thunderbolt(self):
+        try:
+            result = subprocess.run(
+                ['ls', '/sys/bus/thunderbolt/devices/'],
+                capture_output=True, text=True, timeout=2
+            )
+            if result.stdout.strip():
+                devices = result.stdout.strip().split('\n')
+                current_tb = set(d for d in devices if d and not d.startswith('domain'))
+                if not hasattr(self, 'known_tb_devices'):
+                    self.known_tb_devices = current_tb
+                else:
+                    new_tb = current_tb - self.known_tb_devices
+                    for dev in new_tb:
+                        self.parent.root.after(0, self._handle_thunderbolt, dev)
+                    self.known_tb_devices = current_tb
+        except Exception as e:
+            pass
+    
+    def _handle_thunderbolt(self, device):
+        if messagebox.askyesno(
+            "⚡ THUNDERBOLT DMA ATTACK!",
+            f"Thunderbolt connection detected: {device}\n\n"
+            f"Thunderbolt devices can read RAM via DMA!\n\n"
+            f"Shutdown system immediately?"
+        ):
+            self._emergency_shutdown("Thunderbolt DMA")
+    
+    def _emergency_shutdown(self, reason):
+        now = time.time()
+        last_shutdown_file = os.path.expanduser("~/.nester_last_shutdown.txt")
+        try:
+            if os.path.exists(last_shutdown_file):
+                with open(last_shutdown_file, 'r') as f:
+                    last_time = float(f.read().strip())
+                    if now - last_time < 30:
+                        return
+        except Exception as e:
+            pass
+            
+        try:
+            with open(last_shutdown_file, 'w') as f:
+                f.write(str(now))
+        except Exception as e:
+            pass
+            
+        self.last_shutdown_attempt = now
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        log_entry = f"[{timestamp}] EMERGENCY SHUTDOWN: {reason}\n"
+        try:
+            with open(os.path.expanduser("~/.nester_emergency.log"), "a") as f:
+                f.write(log_entry)
+        except Exception as e:
+            pass
+        subprocess.Popen(
+            ['systemctl', 'poweroff', '-i'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+
+# ============================================================
+# IntrusionDetector
+# ============================================================
+
+class IntrusionDetector:
+    def __init__(self, parent_gui):
+        self.parent = parent_gui
+        self.monitoring = False
+        self.monitor_thread = None
+        self.alert_history = {}
+        self.secure_storage = SecureStorage("nester")
+        self.attack_patterns = {
+            'nmap_scan': {
+                'pattern': r'\b(?:nmap|masscan|SYN\s*scan|port\s*scan|znap|unicornscan)\b',
+                'source': 'Port scanner', 'severity': 'medium'
+            },
+            'ssh_bruteforce': {
+                'pattern': r'\b(?:Failed\s+password|authentication\s+failure|Invalid\s+user|max\s+auth\s+errors)\b',
+                'source': 'SSH brute force', 'severity': 'high'
+            },
+            'web_attack': {
+                'pattern': r'\b(?:sqlmap|nikto|gobuster|ffuf|dirb|hydra|wpscan|wfuzz|dirsearch|gospider)\b',
+                'source': 'Web attack', 'severity': 'high'
+            },
+            'port_scan': {
+                'pattern': r'\b(?:CONNECT\s+SCAN|Port\s+scanning|SCAN\s+detected|possible\s+scan|stealth\s+scan)\b',
+                'source': 'Port scanning', 'severity': 'medium'
+            },
+            'dos_attempt': {
+                'pattern': r'\b(?:DDoS|SYN\s+flood|flood|too\s+many\s+connections|connection\s+rate)\b',
+                'source': 'DoS/DDoS attempt', 'severity': 'critical'
+            },
+            'unauthorized': {
+                'pattern': r'\b(?:unauthorized\s+access|permission\s+denied|access\s+denied|authentication\s+error)\b',
+                'source': 'Unauthorized access', 'severity': 'high'
+            },
+            'buffer_overflow': {
+                'pattern': r'\b(?:segfault|buffer\s+overflow|stack\s+smashing|corrupted\s+double-linked)\b',
+                'source': 'Buffer overflow attempt', 'severity': 'critical'
+            },
+            'reverse_shell': {
+                'pattern': r'\b(?:reverse\s+shell|connect-back|backconnect|nc\s+\-e|bash\s+\-i|sh\s+\-i)\b',
+                'source': 'Reverse shell attempt', 'severity': 'critical'
+            },
+            'privilege_escalation': {
+                'pattern': r'\b(?:cve-\d{4}-\d{4,7}|dirty|pwnkit|polkit|sudo\s+bypass)\b',
+                'source': 'Privilege escalation attempt', 'severity': 'critical'
+            }
+        }
+        
+    def start_monitoring(self):
+        if self.monitoring:
+            return
+        self.monitoring = True
+        self.monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
+        self.monitor_thread.start()
+        self.proc_monitor_thread = threading.Thread(target=self._monitor_processes, daemon=True)
+        self.proc_monitor_thread.start()
+        self.net_monitor_thread = threading.Thread(target=self._monitor_network, daemon=True)
+        self.net_monitor_thread.start()
+        self.parent.root.after(0, lambda: self.parent.status_bar.config(
+            text="🛡️ NESTER PROTEKTOR — Monitoring active (logs+procs+net)",
+            fg=self.parent.colors['green']))
+        
+    def stop_monitoring(self):
+        self.monitoring = False
+        self.parent.root.after(0, lambda: self.parent.status_bar.config(
+            text="⚠️ Monitoring stopped", fg=self.parent.colors['yellow']))
+    
+    def play_alert_sound(self, severity):
+        try:
+            if severity == 'critical':
+                os.system('paplay /usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga 2>/dev/null &')
+            elif severity == 'high':
+                os.system('paplay /usr/share/sounds/freedesktop/stereo/complete.oga 2>/dev/null &')
+            else:
+                os.system('paplay /usr/share/sounds/freedesktop/stereo/dialog-warning.oga 2>/dev/null &')
+        except Exception as e:
+            pass
+        
+    def _monitor_loop(self):
+        log_files = [
+            '/var/log/auth.log', '/var/log/syslog', '/var/log/kern.log',
+            '/var/log/apache2/access.log', '/var/log/apache2/error.log',
+            '/var/log/nginx/access.log', '/var/log/fail2ban.log',
+            '/var/log/ufw.log', '/var/log/messages', '/var/log/secure',
+            '/var/log/audit/audit.log'
+        ]
+        last_positions = {}
+        for log_file in log_files:
+            if os.path.exists(log_file):
+                try:
+                    with open(log_file, 'rb') as f:
+                        f.seek(0, os.SEEK_END)
+                        last_positions[log_file] = f.tell()
+                except Exception as e:
+                    pass
+        while self.monitoring:
+            try:
+                for log_file in log_files:
+                    if not os.path.exists(log_file):
+                        continue
+                    try:
+                        with open(log_file, 'rb') as f:
+                            if log_file in last_positions:
+                                f.seek(last_positions[log_file])
+                                new_data = f.read()
+                                if new_data:
+                                    last_positions[log_file] = f.tell()
+                                    for line_b in new_data.split(b'\n'):
+                                        if line_b:
+                                            self._analyze_line(line_b.decode('utf-8', errors='ignore'), log_file)
+                            else:
+                                f.seek(0, os.SEEK_END)
+                                last_positions[log_file] = f.tell()
+                    except (PermissionError, FileNotFoundError):
+                        pass
+                    except Exception as e:
+                        print(f"Error reading {log_file}: {e}")
+                time.sleep(2)
+            except Exception as e:
+                print(f"Error in monitoring loop: {e}")
+                time.sleep(5)
+    
+    def _monitor_processes(self):
+        if 'psutil' not in globals():
+            return
+            
+        suspicious_processes = [
+            'nmap', 'masscan', 'sqlmap', 'hydra', 'john', 'hashcat',
+            'mdk3', 'aireplay', 'reaver', 'tshark', 'bettercap',
+            'metasploit', 'msfconsole', 'msfvenom', 'nc', 'ncat',
+            'socat', 'proxychains', 'torsocks'
+        ]
+        trusted_keywords = ['grep', 'nester', 'nester_tool', 'brave', 'tor', 'antigravity']
+        while self.monitoring:
+            try:
+                for proc in psutil.process_iter(['pid', 'name', 'cmdline', 'username']):
+                    try:
+                        pinfo = proc.info
+                        name = (pinfo['name'] or '').lower()
+                        cmdline = [str(x) for x in (pinfo['cmdline'] or [])]
+                        cmd_str = ' '.join(cmdline).lower()
+                        
+                        if name in suspicious_processes:
+                            is_trusted = False
+                            for trusted in trusted_keywords:
+                                if trusted in cmd_str:
+                                    is_trusted = True
+                                    break
+                            
+                            if 'nester_tool=1' in cmd_str:
+                                is_trusted = True
+                                
+                            if is_trusted:
+                                continue
+                                
+                            pid = pinfo['pid']
+                            user = pinfo['username']
+                            
+                            alert_key = f"process:{name}:{pid}"
+                            now = time.time()
+                            if alert_key not in self.alert_history or now - self.alert_history[alert_key] > 300:
+                                self.alert_history[alert_key] = now
+                                self.parent.root.after(0, self._handle_suspicious_process,
+                                                     name, pid, user, cmd_str)
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                        pass
+                time.sleep(10)
+            except Exception as e:
+                print(f"Process monitor error: {e}")
+                time.sleep(30)
+    
+    def _monitor_network(self):
+        if 'psutil' not in globals():
+            return
+            
+        while self.monitoring:
+            try:
+                is_trusted_env = False
+                for proc in psutil.process_iter(['name']):
+                    try:
+                        if proc.info['name'] and proc.info['name'].lower() in ['brave', 'tor', 'antigravity', 'chrome', 'firefox']:
+                            is_trusted_env = True
+                            break
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        pass
+                
+                limit_syn = 200 if is_trusted_env else 50
+                limit_tw = 2000 if is_trusted_env else 500
+                
+                result = subprocess.run(
+                    ['ss', '-tun'],
+                    capture_output=True, text=True, timeout=5
+                )
+                
+                syn_recv = 0
+                time_wait = 0
+                for line in result.stdout.split('\n'):
+                    cols = line.split()
+                    if len(cols) >= 1:
+                        state = cols[0]
+                        if state == 'SYN-RECV':
+                            syn_recv += 1
+                        elif state == 'TIME-WAIT':
+                            time_wait += 1
+
+                if syn_recv > limit_syn:
+                    self.parent.root.after(0, self._handle_attack,
+                                         'dos_attempt', self.attack_patterns['dos_attempt'],
+                                         '0.0.0.0', f"SYN flood: {syn_recv} half-open connections")
+                if time_wait > limit_tw:
+                    self.parent.root.after(0, self._handle_attack,
+                                         'port_scan', self.attack_patterns['port_scan'],
+                                         '0.0.0.0', f"Skening portów: {time_wait} TIME-WAIT")
+                time.sleep(5)
+            except Exception as e:
+                print(f"Network monitor error: {e}")
+                time.sleep(15)
+    
+    def _analyze_line(self, line, log_file):
+        line_lower = line.lower()
+        for attack_name, attack_info in self.attack_patterns.items():
+            if re.search(attack_info['pattern'], line_lower):
+                ip_match = re.search(r'(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})', line)
+                attacker_ip = ip_match.group(1) if ip_match else "Unknown"
+                alert_key = f"{attack_name}:{attacker_ip}"
+                current_time = time.time()
+                if alert_key in self.alert_history:
+                    if current_time - self.alert_history[alert_key] < 60:
+                        continue
+                self.alert_history[alert_key] = current_time
+                if len(self.alert_history) > 200:
+                    old_keys = [k for k, v in self.alert_history.items()
+                              if current_time - v > 300]
+                    for k in old_keys:
+                        del self.alert_history[k]
+                self.parent.root.after(0, self._handle_attack,
+                                     attack_name, attack_info, attacker_ip, line.strip())
+                break
+    
+    def _handle_suspicious_process(self, proc_name, pid, user, cmd):
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        self.parent.status_bar.config(
+            text=f"🔴 [PROCESS] {proc_name} (PID: {pid}) started by {user}",
+            fg=self.parent.colors['red'])
+        self.play_alert_sound('high')
+        if messagebox.askyesno(
+            "⚠️ SUSPICIOUS PROCESS",
+            f"Attacking tool detected:\n\n"
+            f"Process: {proc_name}\nPID: {pid}\nUser: {user}\n"
+            f"Command: {cmd[:100]}\n\nKill process?"
+        ):
+            try:
+                subprocess.run(['kill', '-15', str(pid)], check=False, timeout=2)
+                time.sleep(1)
+                subprocess.run(['kill', '-9', str(pid)], check=False, timeout=2)
+                self.parent.status_bar.config(
+                    text=f"✅ PROCESS KILLED: {proc_name} (PID: {pid})",
+                    fg=self.parent.colors['green'])
+            except Exception as e:
+                self.parent.status_bar.config(
+                    text=f"❌ Failed to kill {proc_name}: {e}",
+                    fg=self.parent.colors['red'])
+    
+    def _handle_attack(self, attack_name, attack_info, attacker_ip, log_line):
+        severity = attack_info['severity']
+        source = attack_info['source']
+        severity_colors = {
+            'low': self.parent.colors['green'],
+            'medium': self.parent.colors['yellow'],
+            'high': self.parent.colors['red'],
+            'critical': '#ff0000'
+        }
+        alert_color = severity_colors.get(severity, self.parent.colors['red'])
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        self.parent.status_bar.config(
+            text=f"🔴 ALERT [{timestamp}] {source} z IP: {attacker_ip} (severity: {severity})",
+            fg=alert_color)
+        self.play_alert_sound(severity)
+        if attacker_ip not in ["Unknown", "127.0.0.1"]:
+            blocked = self._block_ip(attacker_ip)
+            if blocked:
+                self.parent.status_bar.config(
+                    text=f"🛡️ BLOCKED {attacker_ip} — {source}",
+                    fg=self.parent.colors['green'])
+        if severity in ['high', 'critical']:
+            self.parent.root.after(100, lambda: messagebox.showwarning(
+                "🚨 NESTER — ATTACK DETECTED!",
+                f"Type: {source}\nIP: {attacker_ip}\n"
+                f"Severity: {severity.upper()}\nTime: {timestamp}\n"
+                f"Log: {log_line[:150]}..."
+            ))
+    
+    def _block_ip(self, ip_address):
+        if not shutil.which('iptables'):
+            print("Iptables missing (required for _block_ip)")
+            return False
+            
+        try:
+            sudo_check = subprocess.run(
+                ['sudo', '-n', 'true'],
+                capture_output=True, timeout=2
+            )
+            if sudo_check.returncode != 0:
+                self.parent.root.after(0, lambda: messagebox.showwarning(
+                    "Sudo warning",
+                    f"To automatically block {ip_address}, nester requires passwordless sudo (NOPASSWD).\nIptables rule was not added!"
+                ))
+                return False
+                
+            check = subprocess.run(
+                ['sudo', 'iptables', '-C', 'INPUT', '-s', ip_address, '-j', 'DROP'],
+                capture_output=True, timeout=5)
+            if check.returncode == 0:
+                return True
+            result = subprocess.run(
+                ['sudo', 'iptables', '-A', 'INPUT', '-s', ip_address, '-j', 'DROP'],
+                capture_output=True, text=True, timeout=5)
+            if result.returncode == 0:
+                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                log_entry = f"[{timestamp}] BLOCKED {ip_address}\n"
+                try:
+                    with open(os.path.expanduser("~/.nester_blocks.log"), "a") as f:
+                        f.write(log_entry)
+                except Exception as e:
+                    pass
+                return True
+            return False
+        except Exception as e:
+            print(f"IP block error: {e}")
+            return False
+
+
+# ============================================================
+# REAL TOOL RUNNER — runs tools with live output
+# ============================================================
+
+class ToolRunner:
+    """Runs system tools with real output in GUI"""
+    
+    def __init__(self, output_widget, status_callback):
+        self.output_widget = output_widget
+        self.status_callback = status_callback
+        self.process = None
+        self.running = False
+    
+    def run(self, command, timeout=None):
+        """Runs command and sends output to widget"""
+        if self.running:
+            return
+        
+        self.running = True
+        self.output_widget.delete(1.0, tk.END)
+        self.output_widget.insert(tk.END, f"$ {' '.join(command)}\n{'='*60}\n")
+        
+        if isinstance(command, list) and command[0] != 'env':
+            run_cmd = ['env', 'NESTER_TOOL=1'] + command
+        else:
+            run_cmd = command
+            
+        def target():
+            try:
+                self.process = subprocess.Popen(
+                    run_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1
+                )
+                for line in iter(self.process.stdout.readline, ''):
+                    if not self.running:
+                        self.process.kill()
+                        break
+                    self.output_widget.after(0, lambda l=line: self.output_widget.insert(tk.END, l))
+                    self.output_widget.after(0, lambda: self.output_widget.see(tk.END))
+                
+                self.process.wait()
+                rc = self.process.returncode
+                self.output_widget.after(0, lambda r=rc: self.output_widget.insert(tk.END, f"\n{'='*60}\n[FINISHED] Exit code: {r}\n"))
+                
+                if self.status_callback:
+                    self.output_widget.after(0, lambda r=rc: self.status_callback(f"✅ Tool finished (code: {r})"))
+            except Exception as e:
+                self.output_widget.after(0, lambda err=e: self.output_widget.insert(tk.END, f"\n❌ ERROR: {err}\n"))
+                if self.status_callback:
+                    self.output_widget.after(0, lambda err=e: self.status_callback(f"❌ Błąd: {err}"))
+            finally:
+                self.running = False
+        
+        threading.Thread(target=target, daemon=True).start()
+    
+    def stop(self):
+        """Stops current process"""
+        self.running = False
+        if self.process:
+            try:
+                self.process.kill()
+                self.output_widget.after(0, lambda: self.output_widget.insert(tk.END, "\n⚠️ PROCESS STOPPED BY USER\n"))
+            except Exception as e:
+                pass
+
+
+# ============================================================
+# MAIN GUI — Nester with tools + protector
+# ============================================================
+
+class NesterGUI:
+    def __init__(self):
+        self.root = tk.Tk()
+        self.root.title("Nester v3.0 — Offensive/Defensive Hub + Protector")
+        self.root.geometry("1400x900")
+        self.root.configure(bg='#050505')
+        
+        # Component initialization
+        self.detector = IntrusionDetector(self)
+        self.phys_monitor = PhysicalMonitor(self, self._emergency_shutdown)
+        
+        self.colors = {
+            'bg': '#050505',
+            'fg': '#e0e0e0',
+            'accent': '#ff003c',
+            'green': '#00ff41',
+            'red': '#ff003c',
+            'yellow': '#ffb000',
+            'blue': '#00e5ff',
+            'card_bg': '#0a0a0a',
+            'card_border': '#1a1a1a',
+        }
+        
+        self.root.option_add("*Font", "Orbitron 10")
+        self.setup_ui()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+    
+    def _on_close(self):
+        self.phys_monitor.stop()
+        self.detector.stop_monitoring()
+        self.root.destroy()
+    
+    def _emergency_shutdown(self, reason):
+        self.phys_monitor._emergency_shutdown(reason)
+    
+    def setup_ui(self):
+        # ===== HEADER =====
+        header = tk.Frame(self.root, bg=self.colors['bg'], height=70)
+        header.pack(fill='x', padx=20, pady=(15, 5))
+        
+        title_frame = tk.Frame(header, bg=self.colors['bg'])
+        title_frame.pack(side='left')
+        
+        tk.Label(title_frame, text="💀 NESTER v3",
+                font=("Orbitron", 26, "bold"),
+                fg=self.colors['red'], bg=self.colors['bg']).pack(side='left')
+        
+        tk.Label(title_frame, text="OFFENSIVE / DEFENSIVE HUB",
+                font=("Orbitron", 10, "bold"),
+                fg=self.colors['green'], bg=self.colors['bg']).pack(side='left', padx=15, pady=(8,0))
+        
+        # Protector buttons in header
+        btn_frame = tk.Frame(header, bg=self.colors['bg'])
+        btn_frame.pack(side='right')
+        
+        self.protector_btn = tk.Button(btn_frame, text="🛡️ ACTIVATE PROTECTOR",
+                                      font=("Orbitron", 10, "bold"),
+                                      bg=self.colors['green'], fg='#000000',
+                                      activebackground=self.colors['red'],
+                                      command=self.toggle_protector,
+                                      cursor='hand2', relief='flat', padx=15, pady=8)
+        self.protector_btn.pack(side='left', padx=5)
+        
+        self.emergency_btn = tk.Button(btn_frame, text="☢️ SHUTDOWN",
+                                      font=("Orbitron", 10, "bold"),
+                                      bg='#ff0000', fg='white',
+                                      activebackground='#8b0000',
+                                      command=self._emergency_shutdown_gui,
+                                      cursor='hand2', relief='flat', padx=15, pady=8)
+        self.emergency_btn.pack(side='left', padx=5)
+        
+        # ===== MAIN CONTENT: NOTEBOOK + OUTPUT =====
+        main_paned = tk.PanedWindow(self.root, bg=self.colors['bg'],
+                                    orient=tk.VERTICAL, sashwidth=3,
+                                    sashrelief='sunken')
+        main_paned.pack(fill='both', expand=True, padx=20, pady=5)
+        
+        # Top section: Notebook with tabs
+        top_frame = tk.Frame(main_paned, bg=self.colors['bg'])
+        main_paned.add(top_frame, height=400)
+        
+        self.notebook = ttk.Notebook(top_frame)
+        self.notebook.pack(fill='both', expand=True)
+        
+        # Notebook style
+        style = ttk.Style()
+        style.theme_use('clam')
+        style.configure('TNotebook', background=self.colors['bg'], borderwidth=0)
+        style.configure('TNotebook.Tab', background='#1a1a1a', foreground='#00ff41',
+                       font=('Orbitron', 9, 'bold'), padding=[15, 5])
+        style.map('TNotebook.Tab', background=[('selected', '#0a0a0a')],
+                 foreground=[('selected', '#00e5ff')])
+        
+        # Creating tool tabs
+        self.create_recon_tab()
+        self.create_web_tab()
+        self.create_exploit_tab()
+        self.create_sniffing_tab()
+        self.create_defensive_tab()
+        self.create_tools_tab()
+        
+        # Bottom section: tool output
+        bottom_frame = tk.Frame(main_paned, bg=self.colors['bg'])
+        main_paned.add(bottom_frame, height=300)
+        
+        output_header = tk.Frame(bottom_frame, bg=self.colors['card_bg'])
+        output_header.pack(fill='x')
+        
+        tk.Label(output_header, text="📟 TOOL OUTPUT",
+                font=("Orbitron", 12, "bold"),
+                fg=self.colors['blue'], bg=self.colors['card_bg']).pack(side='left', padx=10, pady=5)
+        
+        self.stop_btn = tk.Button(output_header, text="⏹ STOP",
+                                 font=("Orbitron", 9, "bold"),
+                                 bg=self.colors['red'], fg='white',
+                                 command=self.stop_current_tool,
+                                 cursor='hand2', relief='flat', padx=10)
+        self.stop_btn.pack(side='right', padx=10, pady=5)
+        
+        self.clear_output_btn = tk.Button(output_header, text="🗑️ CLEAR",
+                                         font=("Orbitron", 9, "bold"),
+                                         bg=self.colors['card_bg'], fg=self.colors['yellow'],
+                                         command=self.clear_output,
+                                         cursor='hand2', relief='flat', padx=10)
+        self.clear_output_btn.pack(side='right', padx=5, pady=5)
+        
+        self.output_text = scrolledtext.ScrolledText(
+            bottom_frame, bg='#000000', fg=self.colors['green'],
+            font=("Consolas", 10), insertbackground=self.colors['green'],
+            wrap=tk.WORD)
+        self.output_text.pack(fill='both', expand=True)
+        
+        self.tool_runner = ToolRunner(self.output_text, self.update_status)
+        
+        # ===== STATUS BAR =====
+        self.status_bar = tk.Label(self.root,
+                                   text="Ready | Nester v3.0 — Select tool from tabs",
+                                   bg='#0a0a0a', fg=self.colors['fg'],
+                                   anchor='w', padx=10,
+                                   font=("Orbitron", 9))
+        self.status_bar.pack(side='bottom', fill='x')
+    
+    def update_status(self, text):
+        self.status_bar.config(text=text, fg=self.colors['green'])
+    
+    def stop_current_tool(self):
+        self.tool_runner.stop()
+        self.update_status("⏹ Process stopped")
+    
+    def clear_output(self):
+        self.output_text.delete(1.0, tk.END)
+    
+    # ============ HELPER METHODS FOR TOOLS ============
+    
+    def _get_terminal_emulator(self):
+        terminals = ['x-terminal-emulator', 'gnome-terminal', 'konsole', 'xfce4-terminal', 'xterm']
+        for term in terminals:
+            if shutil.which(term):
+                return term
+        return 'xterm' # Fallback
+        
+    def _run_in_terminal(self, tool_name, command_str):
+        """Uruchamia komendę in new window terminala (natychmiastowe otwarcie)"""
+        term = self._get_terminal_emulator()
+        cmd = [term, "-e", "bash", "-c", f"export NESTER_TOOL=1; echo -e '\\e[1;32m=== {tool_name.upper()} ===\\e[0m'; {command_str}; echo ''; echo 'Press ENTER to close or type command...'; exec bash"]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.update_status(f"▶ Launched {tool_name} in new window ({term})")
+    
+    # ============ TAB 1: RECON ============
+    
+    def create_recon_tab(self):
+        tab = tk.Frame(self.notebook, bg=self.colors['bg'])
+        self.notebook.add(tab, text="🔍 RECON")
+        
+        tools = [
+            ("nmap", "Port and service scanner", lambda: self._run_in_terminal("nmap", "nmap -h | head -n 20")),
+            ("masscan", "Mass port scanner", lambda: self._run_in_terminal("masscan", "sudo masscan -h")),
+            ("theHarvester", "OSINT — domain info gathering", lambda: self._run_in_terminal("theHarvester", "theharvester -h")),
+            ("sherlock", "OSINT — username search", lambda: self._run_in_terminal("sherlock", "sherlock --help")),
+            ("gobuster", "Directory/DNS enumeration", lambda: self._run_in_terminal("gobuster", "gobuster help")),
+            ("dnsrecon", "DNS enumeration", lambda: self._run_in_terminal("dnsrecon", "dnsrecon -h")),
+        ]
+        
+        self._build_tool_grid(tab, tools, 3)
+    
+    # ============ TAB 2: WEB ============
+    
+    def create_web_tab(self):
+        tab = tk.Frame(self.notebook, bg=self.colors['bg'])
+        self.notebook.add(tab, text="🌐 WEB")
+        
+        tools = [
+            ("sqlmap", "SQL Injection test", lambda: self._run_in_terminal("sqlmap", "sqlmap -h")),
+            ("nikto", "Web vulnerability scanner", lambda: self._run_in_terminal("nikto", "nikto -Help")),
+            ("ffuf", "Web fuzzer (dirs/params)", lambda: self._run_in_terminal("ffuf", "ffuf -h")),
+            ("wpscan", "WordPress scanner", lambda: self._run_in_terminal("wpscan", "wpscan -h")),
+            ("dirb", "Directory enumerator", lambda: self._run_in_terminal("dirb", "dirb")),
+            ("hydra", "HTTP forms brute force", lambda: self._run_in_terminal("hydra (web)", "hydra -h")),
+        ]
+        
+        self._build_tool_grid(tab, tools, 3)
+    
+    # ============ TAB 3: EXPLOIT ============
+    
+    def create_exploit_tab(self):
+        tab = tk.Frame(self.notebook, bg=self.colors['bg'])
+        self.notebook.add(tab, text="💥 EXPLOIT")
+        
+        tools = [
+            ("metasploit", "Launch MSFconsole", lambda: self._run_in_terminal("metasploit", "msfconsole")),
+            ("msfvenom", "Generate payload", lambda: self._run_in_terminal("msfvenom", "msfvenom -h")),
+            ("searchsploit", "Search exploits", lambda: self._run_in_terminal("searchsploit", "searchsploit -h")),
+            ("hydra (SSH)", "SSH brute force", lambda: self._run_in_terminal("hydra (SSH)", "hydra -h")),
+            ("hydra (FTP)", "Brute force FTP", lambda: self._run_in_terminal("hydra (FTP)", "hydra -h")),
+            ("crackmapexec", "SMB/WinRM auth testing", lambda: self._run_in_terminal("crackmapexec", "crackmapexec --help")),
+        ]
+        
+        self._build_tool_grid(tab, tools, 3)
+    
+    # ============ TAB 4: SNIFFING ============
+    
+    def create_sniffing_tab(self):
+        tab = tk.Frame(self.notebook, bg=self.colors['bg'])
+        self.notebook.add(tab, text="📡 SNIFFING")
+        
+        tools = [
+            ("wireshark", "Packet analyzer (GUI)", lambda: subprocess.Popen(["wireshark"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)),
+            ("tcpdump", "CLI sniffer", lambda: self._run_in_terminal("tcpdump", "sudo tcpdump -i eth0")),
+            ("bettercap", "MITM / network monitoring", lambda: self._run_in_terminal("bettercap", "sudo bettercap")),
+            ("responder", "LLMNR/NBT-NS poisoner", lambda: self._run_in_terminal("responder", "sudo responder -h")),
+            ("tshark", "CLI sniffer (text)", lambda: self._run_in_terminal("tshark", "sudo tshark -i eth0")),
+            ("netdiscover", "ARP discovery", lambda: self._run_in_terminal("netdiscover", "sudo netdiscover -h")),
+        ]
+        
+        self._build_tool_grid(tab, tools, 3)
+    
+    # ============ TAB 5: DEFENSIVE ============
+    
+    def create_defensive_tab(self):
+        tab = tk.Frame(self.notebook, bg=self.colors['bg'])
+        self.notebook.add(tab, text="🛡️ DEFENSIVE")
+        
+        tools = [
+            ("ufw status", "UFW firewall status", lambda: self._run_in_terminal("ufw status", "sudo ufw status verbose")),
+            ("ufw enable", "Enable UFW firewall", lambda: self._run_in_terminal("ufw enable", "sudo ufw enable")),
+            ("fail2ban status", "Status Fail2ban", lambda: self._run_in_terminal("fail2ban status", "sudo fail2ban-client status")),
+            ("lynis audit", "Security audit", lambda: self._run_in_terminal("lynis audit", "sudo lynis audit system")),
+            ("rkhunter", "Check rootkits", lambda: self._run_in_terminal("rkhunter", "sudo rkhunter --check")),
+            ("clamav scan", "Antivirus scan", lambda: self._run_in_terminal("clamav scan", "clamscan -h")),
+        ]
+        
+        self._build_tool_grid(tab, tools, 3)
+    
+    # ============ TAB 6: TOOLS ============
+    
+    def create_tools_tab(self):
+        tab = tk.Frame(self.notebook, bg=self.colors['bg'])
+        self.notebook.add(tab, text="🧰 TOOLS")
+        
+        tools = [
+            ("hashcat", "Hash cracking (auto mode)", lambda: self._run_in_terminal("hashcat", "hashcat -h | head -n 20")),
+            ("john", "John the Ripper", lambda: self._run_in_terminal("john", "john")),
+            ("impacket", "SMB/WinRM toolset", lambda: self._run_in_terminal("impacket", "ls -l /usr/bin/impacket-* 2>/dev/null")),
+            ("evil-winrm", "WinRM shell", lambda: self._run_in_terminal("evil-winrm", "evil-winrm -h")),
+            ("powershell", "PowerShell (linux)", lambda: self._run_in_terminal("powershell", "pwsh")),
+            ("proxychains", "Run with proxychains", lambda: self._run_in_terminal("proxychains", "proxychains -h")),
+        ]
+        
+        self._build_tool_grid(tab, tools, 3)
+    # ============ BUTTON GRID ============
+    
+    def _build_tool_grid(self, parent, tools, cols=3):
+        """Builds grid of tool cards with FIRE buttons"""
+        frame = tk.Frame(parent, bg=self.colors['bg'])
+        frame.pack(fill='both', expand=True, padx=10, pady=10)
+        
+        for i, (name, desc, callback) in enumerate(tools):
+            row = i // cols
+            col = i % cols
+            
+            card = tk.Frame(frame, bg=self.colors['card_bg'],
+                          highlightbackground=self.colors['card_border'],
+                          highlightthickness=1, padx=10, pady=10,
+                          relief='flat', bd=0)
+            card.grid(row=row, column=col, padx=8, pady=8, sticky='nsew')
+            
+            # Tool name
+            tk.Label(card, text=name.upper(),
+                    font=("Orbitron", 13, "bold"),
+                    fg=self.colors['blue'], bg=self.colors['card_bg'],
+                    anchor='w').pack(fill='x')
+            
+            # Description
+            tk.Label(card, text=desc,
+                    font=("Orbitron", 8),
+                    fg=self.colors['fg'], bg=self.colors['card_bg'],
+                    anchor='w', wraplength=250, justify='left').pack(fill='x', pady=(5, 10))
+            
+            # FIRE button
+            btn = tk.Button(card, text=f"▶ FIRE {name.upper()}",
+                          font=("Orbitron", 10, "bold"),
+                          bg=self.colors['red'], fg='white',
+                          activebackground='#8b0000',
+                          command=callback,
+                          cursor='hand2', relief='flat', padx=10, pady=5)
+            btn.pack(pady=(0, 5))
+        
+        # Grid configuration
+        for i in range(cols):
+            frame.grid_columnconfigure(i, weight=1)
+        for i in range((len(tools) + cols - 1) // cols):
+            frame.grid_rowconfigure(i, weight=1)
+    
+    # ============ PROTEKTOR ============
+    
+    def toggle_protector(self):
+        if hasattr(self.detector, 'monitoring') and self.detector.monitoring:
+            self._stop_protector()
+        else:
+            self._start_protector()
+    
+    def _start_protector(self):
+        self.detector.start_monitoring()
+        self.phys_monitor.start()
+        self.protector_btn.config(text="⚠️ DEZACTIVATE PROTECTOR", bg=self.colors['red'])
+        self.status_bar.config(text="🛡️ NESTER PROTEKTOR — ALL MONITORS ACTIVE",
+                               fg=self.colors['green'])
+        self.output_text.insert(tk.END, "🛡️ Protector started — logs + procs + net + USB\n")
+    
+    def _stop_protector(self):
+        self.detector.stop_monitoring()
+        self.phys_monitor.stop()
+        self.protector_btn.config(text="🛡️ ACTIVATE PROTECTOR", bg=self.colors['green'])
+        self.status_bar.config(text="Ready | Nester v3.0 — Protector disabled",
+                               fg=self.colors['fg'])
+        self.output_text.insert(tk.END, "⚠️ Protector stopped\n")
+    
+    def _emergency_shutdown_gui(self):
+        if messagebox.askyesno(
+            "☢️ EMERGENCY SYSTEM SHUTDOWN",
+            "Are you sure you want to shut down the system immediately?\n\n"
+            "ALL UNSAVED DATA WILL BE LOST!",
+            icon='warning'
+        ):
+            self.phys_monitor._emergency_shutdown("Manual shutdown from GUI")
+    
+    def run(self):
+        self.root.mainloop()
+
+
+# ============================================================
+# FUNCTION: Create .desktop shortcuts on Desktop
+# ============================================================
+
+def create_desktop_shortcuts():
+    """Creates .desktop shortcuts on Desktop"""
+    desktop_dir = os.path.join(Path.home(), "Desktop")
+    if not os.path.exists(desktop_dir) and os.path.exists(os.path.join(Path.home(), "Pulpit")):
+        desktop_dir = os.path.join(Path.home(), "Pulpit")
+    script_path = os.path.abspath(__file__)
+    icon_path = "/usr/share/icons/Adwaita/256x256/apps/utilities-terminal.png"
+    
+    # Ensure directory exists
+    os.makedirs(desktop_dir, exist_ok=True)
+    
+    shortcuts = {
+        "nester.desktop": {
+            "Name": "Nester v3.0",
+            "Comment": "Offensive/Defensive Security Hub",
+            "Exec": f"python3 {script_path}",
+            "Icon": icon_path,
+            "Terminal": "false",
+            "Categories": "Security;System;"
+        },
+        "nester-terminal.desktop": {
+            "Name": "Nester (Terminal)",
+            "Comment": "Nester in terminal (visible output)",
+            "Exec": f"x-terminal-emulator -e 'python3 {script_path}'",
+            "Icon": icon_path,
+            "Terminal": "false",
+            "Categories": "Security;System;"
+        }
+    }
+    
+    created = []
+    for filename, config in shortcuts.items():
+        filepath = os.path.join(desktop_dir, filename)
+        try:
+            with open(filepath, 'w') as f:
+                f.write("[Desktop Entry]\n")
+                f.write("Version=1.0\n")
+                f.write("Type=Application\n")
+                for key, value in config.items():
+                    f.write(f"{key}={value}\n")
+            os.chmod(filepath, 0o755)
+            created.append(filepath)
+        except Exception as e:
+            print(f"❌ Error creating {filename}: {e}")
+    
+    return created
+
+
+# ============================================================
+# ENTRY POINT
+# ============================================================
+
+if __name__ == "__main__":
+    print("=" * 60)
+    print("  NESTER v3.0 — Offensive/Defensive Hub + Protector")
+    print("  Author: NesterUser")
+    print("=" * 60)
+    
+    # Check sudo for iptables
+    if shutil.which('iptables'):
+        try:
+            result = subprocess.run(
+                ['sudo', '-n', 'iptables', '-L', '-n'],
+                capture_output=True, text=True, timeout=5
+            )
+            if result.returncode != 0:
+                print("⚠️  WARNING: Missing sudo configuration for iptables!")
+                print("   Run:")
+                print("   echo '$(whoami) ALL=(ALL) NOPASSWD: /sbin/iptables' | sudo tee /etc/sudoers.d/nester")
+                print("   echo '$(whoami) ALL=(ALL) NOPASSWD: /sbin/iptables-save' | sudo tee -a /etc/sudoers.d/nester")
+        except Exception as e:
+            print(f"⚠️  Cannot check sudo configuration: {e}")
+    else:
+        print("⚠️  Info: iptables is not installed, IP blocking features will be unavailable.")
+    
+    # Creating desktop shortcuts
+    created = create_desktop_shortcuts()
+    if created:
+        print(f"✅ Created shortcuts on Desktop:")
+        for path in created:
+            print(f"   • {path}")
+    else:
+        print("⚠️  Desktop shortcuts not created")
+    
+    # Start GUI
+    app = NesterGUI()
+    app.run()
