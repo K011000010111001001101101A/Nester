@@ -1,0 +1,53 @@
+WARNING!!! This code works only on Kali Linux!!!
+
+# Nester v3.0 — Offensive/Defensive Security Hub + Real-time Protector
+
+Nester is a desktop GUI application built with Python/Tkinter for Kali Linux. It serves as a central hub for offensive security tools and defensive monitoring, designed for authorized penetration testing and security assessments.
+
+## Features
+
+### 🧰 6 Tool Tabs
+- **RECON** — nmap, masscan, theHarvester, sherlock, gobuster, dnsrecon
+- **WEB** — sqlmap, nikto, ffuf, wpscan, dirb, hydra
+- **EXPLOIT** — metasploit, msfvenom, searchsploit, hydra (SSH/FTP), crackmapexec
+- **SNIFFING** — wireshark, tcpdump, bettercap, responder, tshark, netdiscover
+- **DEFENSIVE** — ufw, fail2ban, lynis, rkhunter, clamav
+- **TOOLS** — hashcat, john, impacket, evil-winrm, powershell, proxychains
+
+All tools launch in a real terminal window with live output.
+
+### 🛡️ Protector (Real-time IDS)
+- **Log monitoring** — watches /var/log/auth.log, syslog, kern.log, apache/nginx logs, fail2ban, ufw, auditd
+- **Process monitoring** — detects running attack tools (nmap, sqlmap, hydra, metasploit, etc.) and offers to kill them
+- **Network monitoring** — detects SYN floods and port scans via `ss`
+- **Automatic IP blocking** — blocks attacker IPs via iptables with sudo
+- **Severity levels** — low/medium/high/critical with distinct alert sounds
+
+### 👁️ Physical Monitor
+- **USB device tracking** — detects new USB devices (BadUSB/Rubber Ducky protection), asks to trust or block
+- **Lid state monitoring** — triggers safe shutdown when laptop lid is closed
+- **Thunderbolt DMA attack detection** — detects Thunderbolt connections and offers emergency shutdown
+- **Emergency shutdown** — instant system poweroff via systemctl
+
+### 🔐 SecureStorage
+- Encrypted credential storage using `cryptography.fernet` + machine-id derived key
+- Optional keyring backend when available
+- Stores API keys, passwords, tokens securely per-machine
+
+## Requirements
+
+- Kali Linux
+- Python 3.8+
+- `python3-tk`, `python3-psutil`, `python3-cryptography`
+- Sudo privileges for iptables
+- All tools listed above must be installed (`apt install <tool>`)
+
+## Installation
+
+```bash
+# Install dependencies
+sudo apt update
+sudo apt install python3-tk python3-psutil python3-cryptography kali-linux-headless
+
+# Run
+python3 nester.py
